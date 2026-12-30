@@ -1,0 +1,41 @@
+name: lean-bench mac measure
+on:
+  push:
+    branches: [lean-bench/mac-measure]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Machine
+        run: |
+          sw_vers; sysctl -n hw.model machdep.cpu.brand_string hw.ncpu hw.memsize kern.hv_vmm_present; uptime
+          swiftc -O scripts/perf/desktop/acperf.swift -o "$RUNNER_TEMP/acperf"
+          "$RUNNER_TEMP/acperf" display; "$RUNNER_TEMP/acperf" canpost; "$RUNNER_TEMP/acperf" cancapture
+      - name: Published app
+        run: |
+          mkdir -p "$HOME/lb/control"
+          curl -fsSL -o "$RUNNER_TEMP/a.zip" https://github.com/ardia-browser/ardia/releases/download/v0.2.53/Ardia-0.2.53.zip
+          ditto -x -k "$RUNNER_TEMP/a.zip" "$HOME/lb/control"
+          ls "$HOME/lb/control"; codesign -dvv "$HOME/lb/control/Ardia.app" 2>&1 | head -8
+      - name: Vitals
+        run: |
+          node scripts/perf/desktop/vitals.mjs --rounds 1 --power --out "$HOME/lb/out" --browser ardia-control="$HOME/lb/control/Ardia.app" || echo "exit $?"
+          uptime
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac-vitals
+          path: |
+            ~/lb/out/vitals.json
+            ~/lb/out/vitals.md
+          retention-days: 14
