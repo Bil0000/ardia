@@ -1,0 +1,41 @@
+name: lean-mem parked textures
+on:
+  push:
+    branches: [lean-mem/parked-textures]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: matrix.side == 'before'
+        run: cp lean-mem-base.rs third_party/gpui/gpui_apple/src/metal_renderer.rs
+      - run: scripts/ci/metal-toolchain.sh
+      - run: rustup toolchain install
+      - name: Build the tests
+        run: cargo test --locked -p gpui_apple -p gpui_macos --lib --no-run
+      - name: Every order of hide, show, draw and GPU done
+        if: '!cancelled()'
+        run: cargo test --locked -p gpui_apple -p gpui_macos --lib a_parked_window_frees -- --nocapture
+      - name: Measure
+        if: '!cancelled()'
+        run: cargo test --locked -p gpui_apple -p gpui_macos --lib lean_mem_measure -- --ignored --nocapture --test-threads=1
+      - name: All tests of both crates
+        if: '!cancelled()'
+        run: cargo test --locked --no-fail-fast -p gpui_apple -p gpui_macos --lib -- --test-threads=1
+      - name: Clippy
+        if: '!cancelled()'
+        run: |
+          cargo clippy --locked --no-deps -p gpui_apple -p gpui_macos --all-targets --message-format=short 2>&1 | grep -E '^third_party.*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > "$RUNNER_TEMP/clippy.txt" || true
+          wc -l "$RUNNER_TEMP/clippy.txt"; shasum "$RUNNER_TEMP/clippy.txt"; grep -c metal_renderer.rs "$RUNNER_TEMP/clippy.txt" || true
