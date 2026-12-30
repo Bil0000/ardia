@@ -964,6 +964,78 @@ mod tests {
     }
 
     #[test]
+    fn a_swipe_goes_the_same_way_without_the_pages_later_updates() {
+        use engine::{EngineEvent, EventBus, PageScrollAck, ViewToken};
+
+        let view = ViewToken::from_raw(7).unwrap();
+        let swipe = |order: usize, every_update: bool| {
+            let bus = EventBus::with_capacity(1);
+            let events = bus.subscribe();
+            let mut lookup = Lookup::page(Some(7));
+            let mut tracker = SwipeTracker::default();
+            let (mut seen, mut awaits_update) = (Vec::new(), false);
+            for at in 0..6 {
+                let action = order / 8_usize.pow(at) % 8;
+                let mut moves = |phase, dx| {
+                    let input = step(phase, dx, 0.0, f64::from(at) * 0.01);
+                    seen.extend(tracker.scroll(input, &mut lookup).emitted);
+                    seen.extend(tracker.settle(&mut lookup));
+                };
+                let ack = |ack| {
+                    let consumed = action == 5;
+                    bus.publish(EngineEvent::PageScroll {
+                        view,
+                        ack,
+                        consumed,
+                    });
+                };
+                match action {
+                    0 => moves(ScrollPhase::Began, 90.0),
+                    1 => moves(ScrollPhase::Changed, 5.0),
+                    2 => moves(ScrollPhase::Ended, 0.0),
+                    3 => {
+                        awaits_update = true;
+                        ack(PageScrollAck::Begin);
+                    }
+                    4 | 5 => {
+                        if std::mem::take(&mut awaits_update) || every_update {
+                            ack(PageScrollAck::Update);
+                        }
+                    }
+                    6 => bus.publish(EngineEvent::PageOverscroll {
+                        view,
+                        allows_horizontal: true,
+                    }),
+                    _ => {
+                        bus.publish(EngineEvent::Started);
+                        continue;
+                    }
+                }
+                for event in events.drain() {
+                    match event {
+                        EngineEvent::PageScroll { ack, consumed, .. } => {
+                            tracker.renderer_acked(7, ack == PageScrollAck::Begin, consumed);
+                        }
+                        EngineEvent::PageOverscroll { .. } => {
+                            tracker.renderer_overscrolled(7, true)
+                        }
+                        _ => continue,
+                    }
+                    seen.extend(tracker.settle(&mut lookup));
+                }
+            }
+            seen
+        };
+        let mut swipes = 0;
+        for order in 0..8_usize.pow(6) {
+            let seen = swipe(order, true);
+            assert_eq!(seen, swipe(order, false), "order {order:o}");
+            swipes += usize::from(!seen.is_empty());
+        }
+        assert!(swipes > 0);
+    }
+
+    #[test]
     fn swipes_need_the_system_setting_and_precise_phased_deltas() {
         let mut lookup = Lookup::page(None);
         lookup.system = false;

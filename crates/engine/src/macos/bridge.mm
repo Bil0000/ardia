@@ -217,6 +217,7 @@ static NSString *StageSharedImage(NSData *image) {
 
 namespace {
 const void *const kPageFullscreenKey = &kPageFullscreenKey;
+const void *const kAwaitsScrollUpdateKey = &kAwaitsScrollUpdateKey;
 void ReplyForDelegateAttempt(uint64_t attempt, BOOL quit);
 }
 
@@ -2546,6 +2547,9 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
 
 - (void)pageView:(NSView *)view ackedScroll:(ArdiaCorePageScrollAck)ack consumed:(BOOL)consumed {
   NSView *tabView = TabViewAround(view);
+  const bool begins = ack == ArdiaCorePageScrollAckBegin;
+  if (!begins && !objc_getAssociatedObject(tabView, kAwaitsScrollUpdateKey)) return;
+  objc_setAssociatedObject(tabView, kAwaitsScrollUpdateKey, begins ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   Emit(@{@"event" : @"scrollAck", @"view" : @((uint64_t)(uintptr_t)(__bridge void *)tabView), @"ack" : @((int)ack), @"consumed" : @(consumed)});
 }
 

@@ -1,0 +1,50 @@
+name: lean-events page scrolls
+on:
+  push:
+    branches: [lean-events/page-scrolls]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: The new check on today's bridge must fail
+        run: |
+          cp crates/engine/src/macos/bridge.mm "$RUNNER_TEMP/bridge-fixed.mm"
+          cp lean-events-base.mm crates/engine/src/macos/bridge.mm
+          cargo test --locked -p engine --test appkit_main_thread --no-run
+          if cargo test --locked -p engine --test appkit_main_thread > "$RUNNER_TEMP/base.txt" 2>&1; then cat "$RUNNER_TEMP/base.txt"; echo "::error::the new check passed without the fix"; exit 1; fi
+          cat "$RUNNER_TEMP/base.txt"
+          grep -F "test a scroll reports its start and first update only ... FAILED" "$RUNNER_TEMP/base.txt"
+          grep -F "100 updates sent 101 events" "$RUNNER_TEMP/base.txt"
+      - name: The same checks on the fixed bridge
+        if: '!cancelled()'
+        run: |
+          cp "$RUNNER_TEMP/bridge-fixed.mm" crates/engine/src/macos/bridge.mm
+          cargo test --locked -p engine --test appkit_main_thread
+      - name: Every engine test
+        if: '!cancelled()'
+        run: cargo test --locked --no-fail-fast -p engine
+      - name: Clippy
+        if: '!cancelled()'
+        run: cargo clippy --locked -p engine --no-deps --all-targets -- -D warnings
+      - name: Time one update on both bridges
+        if: '!cancelled()'
+        run: |
+          cp lean-events-time.rs crates/engine/tests/appkit_main_thread/cases.rs
+          time_it() {
+            bin=$(cargo test --locked --release -p engine --test appkit_main_thread --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "appkit_main_thread").executable')
+            "$bin" --lean-time-child
+          }
+          cp lean-events-base.mm crates/engine/src/macos/bridge.mm
+          echo "== today"; time_it
+          cp "$RUNNER_TEMP/bridge-fixed.mm" crates/engine/src/macos/bridge.mm
+          echo "== fixed"; time_it

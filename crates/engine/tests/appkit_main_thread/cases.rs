@@ -2009,6 +2009,7 @@ mod appkit {
         use objc2::runtime::{AnyObject, Sel};
 
         static COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static SCROLLS: Mutex<Vec<engine::EngineEvent>> = Mutex::new(Vec::new());
         pub static ASKING: AtomicBool = AtomicBool::new(false);
 
         pub unsafe extern "C" fn note(_: *mut c_void, json: *const c_char) {
@@ -2017,6 +2018,14 @@ mod appkit {
             if let Some(command) = event["command"].as_str() {
                 COMMANDS.lock().unwrap().push(command.to_owned());
             }
+            if event["event"] == "scrollAck" {
+                let scroll = engine::macos::decode_bridge_event(&json);
+                SCROLLS.lock().unwrap().extend(scroll);
+            }
+        }
+
+        pub fn scrolls() -> Vec<engine::EngineEvent> {
+            std::mem::take(&mut *SCROLLS.lock().unwrap())
         }
 
         pub fn commands() -> Vec<String> {
@@ -2096,6 +2105,71 @@ mod appkit {
         _: MainThreadMarker,
     ) -> Result<(), String> {
         the_child_check_passes(REPEATED_QUIT_CHILD, "repeated quit")
+    }
+
+    const PAGE_SCROLL_CHILD: &str = "--page-scroll-child";
+
+    fn a_scroll_reports_its_start_and_first_update_only_child(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        use engine::PageScrollAck::{Begin, Update};
+        use engine::{EngineEvent, PageScrollAck, ViewToken};
+        use objc2::class;
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::AnyClass;
+        use repeated_quits::{note, scrolls};
+
+        platform::install_bridge_host_for_test(note)
+            .map_err(|e| format!("the bridge takes this host: {e}"))?;
+        let class = AnyClass::get(c"ABScrollObserver").ok_or("no scroll observer")?;
+        let observer: Retained<AnyObject> = unsafe { msg_send![class, new] };
+        let open = || -> Retained<AnyObject> { unsafe { msg_send![class!(NSView), new] } };
+        let send = |page: &Retained<AnyObject>, ack: PageScrollAck, consumed: bool| {
+            let raw = isize::from(ack == Update);
+            let _: () = unsafe {
+                msg_send![&*observer, pageView: &**page, ackedScroll: raw, consumed: consumed]
+            };
+            let view = ViewToken::from_raw(Retained::as_ptr(page) as u64).expect("a view");
+            EngineEvent::PageScroll {
+                view,
+                ack,
+                consumed,
+            }
+        };
+        let mut pages = [open(), open()];
+        send(&pages[0], Begin, false);
+        for _ in 0..100 {
+            send(&pages[0], Update, true);
+        }
+        let sent = scrolls().len();
+        ensure(sent == 2, format!("100 updates sent {sent} events"))?;
+
+        let mut begun = [false; 2];
+        for order in 0..8_usize.pow(4) {
+            let mut wanted = Vec::new();
+            for step in (0..4).map(|at| order / 8_usize.pow(at) % 8) {
+                let (side, step) = (step % 2, step / 2);
+                autoreleasepool(|_| match step {
+                    0 => pages[side] = open(),
+                    1 => wanted.push(send(&pages[side], Begin, false)),
+                    _ => {
+                        let update = send(&pages[side], Update, step == 2);
+                        wanted.extend(begun[side].then_some(update));
+                    }
+                });
+                begun[side] = step == 1;
+            }
+            let sent = scrolls();
+            ensure(
+                sent == wanted,
+                format!("order {order:o}: {sent:?}, not {wanted:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn a_scroll_reports_its_start_and_first_update_only(_: MainThreadMarker) -> Result<(), String> {
+        the_child_check_passes(PAGE_SCROLL_CHILD, "page scroll")
     }
 
     mod terminate_replies {
@@ -2782,6 +2856,10 @@ mod appkit {
                 "repeated quit",
                 a_quit_repeated_while_one_is_asked_about_is_reported_child,
             )),
+            Some(PAGE_SCROLL_CHILD) => Some((
+                "page scroll",
+                a_scroll_reports_its_start_and_first_update_only_child,
+            )),
             Some(QUESTION_KEYBOARD_CHILD) => Some((
                 "question keyboard",
                 a_question_that_blocks_the_app_keeps_the_keyboard_child,
@@ -2804,7 +2882,11 @@ mod appkit {
                 }
             };
         }
-        let checks: [(&str, Check); 31] = [
+        let checks: [(&str, Check); 32] = [
+            (
+                "a scroll reports its start and first update only",
+                a_scroll_reports_its_start_and_first_update_only,
+            ),
             (
                 "a key the print preview hands on doesn't act on the page",
                 a_key_the_print_preview_hands_on_does_not_act_on_the_page,

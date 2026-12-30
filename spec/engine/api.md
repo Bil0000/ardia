@@ -911,7 +911,8 @@ runs only on the mock engine, in a scratch folder.
 ## Open questions
 
 - **Scroll events.** The Mac's `scrollAck`/`overscroll` events and `page_view` name an `NSView` token
-  (`ViewToken`), which desktop tabs don't have. Giving `EngineEvent::PageScroll` and `PageOverscroll` an optional
+  (`ViewToken`), which desktop tabs don't have. `scrollAck` reports the start of a scroll and its first update, never
+  the later ones. Giving `EngineEvent::PageScroll` and `PageOverscroll` an optional
   tab, and adding a `setScrollObserver` op, would bring them to Linux and Windows; it changes the shared event type,
   so it waits for a consumer on those platforms.
 - **Wayland sharing.** Building GPUI's Wayland client on Chromium's `wl_display` needs `from_foreign_display` and a
