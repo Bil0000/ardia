@@ -1272,6 +1272,10 @@ pub(crate) enum WindowMoveStart {
 }
 
 impl WaylandClientStatePtr {
+    pub(crate) fn window(&self, surface_id: &ObjectId) -> Option<WaylandWindowStatePtr> {
+        get_window(&mut self.0.upgrade()?.borrow_mut(), surface_id)
+    }
+
     pub(crate) fn floating_parent_for(
         &self,
         floating: &WaylandWindowStatePtr,
