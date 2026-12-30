@@ -1,0 +1,61 @@
+name: lean-bench mac build
+on:
+  push:
+    branches: [lean-bench/mac-build]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: control-e1aa1dfe575
+            repository: ardia-browser/ardia
+            ref: e1aa1dfe57553394696c7d89b38c06d3f0557179
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: |
+          sw_vers; xcodebuild -version; xcrun --sdk macosx --show-sdk-version; ls -d /Applications/Xcode*.app; df -h /; sysctl -n hw.ncpu hw.memsize
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: lean-mac-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: scripts/ci/metal-toolchain.sh
+      - run: rustup toolchain install
+      - name: Build
+        run: scripts/build/macos.sh --release --brand release --out "$RUNNER_TEMP/out"
+      - name: Pack
+        run: |
+          app="$RUNNER_TEMP/out/Ardia.app"
+          codesign -dvvv "$app" 2>&1 | grep -E 'CDHash=|Signature='
+          printf '%s\n' "${{ matrix.ref }}" > "$RUNNER_TEMP/out/ref.txt"
+          tar -czf "$RUNNER_TEMP/app.tgz" -C "$RUNNER_TEMP/out" Ardia.app ref.txt
+          ls -la "$RUNNER_TEMP/app.tgz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac-app-${{ matrix.name }}
+          path: ${{ runner.temp }}/app.tgz
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: lean-mac-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
