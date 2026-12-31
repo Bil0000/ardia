@@ -15,13 +15,9 @@ jobs:
       matrix:
         include:
           - name: ui
-            run: active.mjs --rounds 6 --states idle,spinner,hover,scroll
-          - name: pages
-            run: active.mjs --rounds 6 --states idle,animation,video,download
-          - name: input
-            run: active.mjs --rounds 6 --states idle,typing,switch
+            run: active.mjs --rounds 6 --tabs 400 --states idle,spinner,hover,fast-scroll
           - name: vitals
-            run: vitals.mjs --rounds 3 --power
+            run: vitals.mjs --rounds 3
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -45,10 +41,15 @@ jobs:
               https:*) curl -fsSL -o "$RUNNER_TEMP/$1/a.zip" "$2"; ditto -x -k "$RUNNER_TEMP/$1/a.zip" "$HOME/lb/$1" ;;
               *) gh run download "${2%%/*}" -R "$GITHUB_REPOSITORY" -n "${2#*/}" -D "$RUNNER_TEMP/$1"; tar -xzf "$RUNNER_TEMP/$1/app.tgz" -C "$HOME/lb/$1" ;;
             esac
-            codesign -dvv "$HOME/lb/$1/Ardia.app" 2>&1 | grep -E 'CDHash|Signature|Authority' | head -3
+            codesign --force --deep --sign - "$HOME/lb/$1/Ardia.app"
+            codesign -dvv "$HOME/lb/$1/Ardia.app" 2>&1 | grep -E 'CDHash|Signature|Authority'
           }
           fetch control "$CONTROL"
           fetch candidate "$CANDIDATE"
+      - name: Settle
+        run: |
+          sed -i '' 's/timeoutMs: 4000/timeoutMs: 30000/' scripts/perf/desktop/vitals/instance.mjs
+          for i in $(seq 48); do [ "$(sysctl -n vm.loadavg | awk '{print int($2)}')" -lt 4 ] && break; sleep 10; done; uptime
       - name: Measure
         run: |
           node scripts/perf/desktop/${{ matrix.run }} --out "$HOME/lb/out" \

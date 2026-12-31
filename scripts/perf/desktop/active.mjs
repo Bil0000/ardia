@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
-import { createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { join, resolve } from "node:path";
@@ -17,7 +17,7 @@ import { footprint, parseStat, processProbe, usageDelta } from "./vitals/probes/
 import { compareRounds, describeComparison } from "./vitals/stats.mjs";
 
 const mac = process.platform === "darwin";
-const ORDER = ["idle", "spinner", "animation", "video", "hover", "scroll", "typing", "download", "switch"];
+const ORDER = ["idle", "spinner", "animation", "video", "hover", "scroll", "fast-scroll", "typing", "download", "switch"];
 
 const help = `What Ardia costs while it is used: CPU, wakeups, memory and presented frames per state
 
@@ -33,7 +33,10 @@ const help = `What Ardia costs while it is used: CPU, wakeups, memory and presen
 
 One instance per build and round goes through every state. A state counts only when its own counter moved
 (requests held, frames drawn or decoded, queries run, bytes sent). Exit 2 means a state failed.
-Linux needs a display (xvfb-run) and ffmpeg for video. Its wakeups are scheduler switches of all threads.
+The table says how each state got its input: "real" is an X11 pointer, wheel or keyboard event (xdotool, Linux),
+"synthetic" a control socket request, after which Ardia redraws its window whether or not anything changed.
+fast-scroll turns the wheel 60 times a second, as an estimate for a touchpad.
+Linux needs a display (xvfb-run) with a window manager, xdotool, and ffmpeg for video. Its wakeups are scheduler switches of all threads.
 "CPU % without software drawing" leaves out the browser process's llvmpipe and swapchain copy threads,
 which do a graphics card's work on a machine that has none.`;
 
@@ -89,33 +92,65 @@ async function pageProgress(s, path) {
   }
 }
 
+async function xdotool(args) {
+  const [code] = await once(spawn("xdotool", args, { stdio: "ignore" }), "exit");
+  if (code !== 0) throw new Error(`xdotool ${args[0]} exited with ${code}`);
+}
+
+function mainWindow(pid) {
+  if (mac) return null;
+  const run = (...args) => execFileSync("xdotool", args, { encoding: "utf8", timeout: 5000 }).trim().split("\n");
+  const windows = run("search", "--onlyvisible", "--pid", String(pid)).map((id) => {
+    const at = Object.fromEntries(run("getwindowgeometry", "--shell", id).map((line) => line.split("=")));
+    return { id, x: +at.X, y: +at.Y, area: at.WIDTH * at.HEIGHT };
+  });
+  return windows.sort((a, b) => b.area - a.area)[0];
+}
+
 const open = (s, path) => s.ctl.must("new_tab", { url: s.pages.origin + path });
 const page = (path) => ({ start: (s) => open(s, path), progress: (s) => pageProgress(s, path) });
 
-const STATES = {
+const TEXT = "daily briefi";
+const at = (s, x, y) => ["mousemove", String(s.window.x + x), String(s.window.y + y)];
+const wheel = (every) => ({
+  every, progress: presented, start: (s) => mac || xdotool(at(s, 120, 420)),
+  real: (s, i) => ["click", "--delay", "0", Math.floor(i * every / 1920) % 2 ? "4" : "5"],
+  synthetic: (s, i) => input(s, { type: "scroll", x: 120, y: 420, dx: 0, dy: (Math.floor(i * every / 1920) % 2 ? 1.1 : -1.1) * every }),
+});
+const clickRow = (s, i) => [...at(s, 100, 250 + (i % 8) * 40), "click", "1"];
+const press = (s, i) => (mac ? s.ctl.must("activate_tab", { tab: s.tabs[i % 8] }) : xdotool(clickRow(s, i)));
+
+export const STATES = {
   idle: { progress: () => performance.now() },
   spinner: { start: (s) => open(s, "/spinner"), progress: (s) => (s.pages.held.size ? performance.now() : 0) },
   animation: page("/animation"),
   video: page("/video"),
-  hover: { every: 16, step: (s, i) => input(s, { type: "move", x: 120, y: 180 + (i * 9) % 470 }), progress: presented },
-  scroll: { every: 16, step: (s, i) => input(s, { type: "scroll", x: 120, y: 420, dx: 0, dy: i % 240 < 120 ? -18 : 18 }), progress: presented },
+  hover: {
+    every: 16, progress: presented, real: (s, i) => at(s, 120, 180 + (i * 9) % 470),
+    synthetic: (s, i) => input(s, { type: "move", x: 120, y: 180 + (i * 9) % 470 }),
+  },
+  scroll: wheel(48),
+  "fast-scroll": wheel(16),
   typing: {
-    every: 100, start: (s) => input(s, { type: "key", key: mac ? "cmd-l" : "ctrl-l" }),
-    step: (s, i) => input(s, i % 24 < 12 ? { type: "text", text: "daily briefi"[i % 24] } : { type: "key", key: "backspace" }),
-    progress: async (s) => (await s.ctl.must("profile")).spans["omnibox.query"].count,
-    stop: (s) => input(s, { type: "key", key: "escape" }, { type: "key", key: "escape" }),
+    every: 100, progress: async (s) => (await s.ctl.must("profile")).spans["omnibox.query"].count,
+    start: (s) => (mac ? input(s, { type: "key", key: "cmd-l" }) : xdotool(["windowfocus", "--sync", s.window.id, "key", "ctrl+l"])),
+    real: (s, i) => ["key", "--delay", "0", i % 24 < 12 ? TEXT[i % 24].replace(" ", "space") : "BackSpace"],
+    synthetic: (s, i) => input(s, i % 24 < 12 ? { type: "text", text: TEXT[i % 24] } : { type: "key", key: "backspace" }),
+    stop: (s) => (mac ? input(s, { type: "key", key: "escape" }, { type: "key", key: "escape" }) : xdotool(["key", "Escape", "key", "Escape"])),
   },
   download: { start: (s) => open(s, "/download"), progress: (s) => s.pages.sent },
   switch: {
-    every: 500, step: (s, i) => s.ctl.must("activate_tab", { tab: s.tabs[i % 8] }), progress: presented,
+    every: 500, progress: presented, real: clickRow, synthetic: press,
     start: async (s) => {
-      for (const tab of s.tabs.slice(0, 8)) {
-        await s.ctl.must("activate_tab", { tab });
+      for (let i = 0; i < 8; i++) {
+        await press(s, i);
         await sleep(1000);
       }
     },
   },
 };
+
+export const inputOf = (state) => (state.every ? (mac ? "synthetic" : "real") : "none");
 
 function browserThreads(pid) {
   const cpu = {};
@@ -131,7 +166,7 @@ function browserThreads(pid) {
   return cpu;
 }
 
-function threadCpu(before, after, secs, hz) {
+export function threadCpu(before, after, secs, hz) {
   const names = {};
   for (const [tid, { name, ticks }] of Object.entries(after)) {
     names[name] = (names[name] ?? 0) + (ticks - (before[tid]?.name === name ? before[tid].ticks : 0)) * 100 / hz / secs;
@@ -139,13 +174,18 @@ function threadCpu(before, after, secs, hz) {
   return Object.fromEntries(Object.entries(names).filter(([, cpu]) => cpu >= 0.05).sort((a, b) => b[1] - a[1]));
 }
 
-async function hold(s, { every, step }, ms) {
+export function inputScript(s, { every, real }, ms) {
+  return Array.from({ length: Math.round(ms / every) }, (_, i) => [...real(s, i), "sleep", String((every - 0.5) / 1000)]).flat();
+}
+
+async function hold(s, state, ms) {
+  if (!state.every) return sleep(ms).then(() => 0);
+  if (!mac) return xdotool(inputScript(s, state, ms)).then(() => Math.round(ms / state.every));
   const start = performance.now();
-  if (!step) return sleep(ms).then(() => 0);
   let steps = 0;
   while (performance.now() - start < ms) {
-    await step(s, steps++);
-    await sleep(Math.max(0, start + steps * every - performance.now()));
+    await state.synthetic(s, steps++);
+    await sleep(Math.max(0, start + steps * state.every - performance.now()));
   }
   return steps;
 }
@@ -153,7 +193,7 @@ async function hold(s, { every, step }, ms) {
 async function reset(s) {
   s.pages.release();
   await s.ctl.must("activate_tab", { tab: s.tabs[0] });
-  await input(s, { type: "leave", x: 0, y: 0 });
+  await (mac ? input(s, { type: "leave", x: 0, y: 0 }) : xdotool(["mousemove", "0", "0"]));
   const [window] = await s.ctl.must("windows");
   for (const { id } of window.tabs) if (!s.tabs.includes(id)) await s.ctl.must("close_tab", { tab: id });
   await sleep(3000);
@@ -163,18 +203,21 @@ async function measure(s, name, ms) {
   const state = STATES[name];
   await state.start?.(s);
   await sleep(3000);
-  const from = { progress: await state.progress(s), frames: await presented(s) };
+  const drawn = async () => (await s.ctl.must("profile")).frames.main;
+  const from = { progress: await state.progress(s), ...(await drawn()) };
   const threads = browserThreads(s.app.pid), before = s.usage();
   const steps = await hold(s, state, ms);
   const after = s.usage(), threadsAfter = browserThreads(s.app.pid);
-  const to = { progress: await state.progress(s), frames: await presented(s) };
+  const to = { progress: await state.progress(s), ...(await drawn()) };
   await state.stop?.(s);
   if (!(to.progress > from.progress)) throw new Error(`${name} made no progress (${from.progress} to ${to.progress})`);
   const { total, kinds } = usageDelta(before, after);
   const secs = (after[0].at - before[0].at) / 1000;
   const byThread = mac ? null : threadCpu(threads, threadsAfter, secs, s.hz);
   const drawing = byThread && Object.keys(byThread).filter((n) => /^(llvmpipe|WSI swapchain)/.test(n)).reduce((sum, n) => sum + byThread[n], 0);
-  return { cpu: total.cpu, ownCpu: byThread ? total.cpu - drawing : undefined, threads: byThread, wakeups: total.wakeups, mw: total.milliwatts, fps: (to.frames - from.frames) / secs, memory: footprint(after).totalMB, steps, kinds };
+  const frames = to.frames - from.frames;
+  const perFrame = (phase) => (frames ? (to[phase].total_ms - from[phase].total_ms) / frames : undefined);
+  return { input: inputOf(state), drawMs: perFrame("draw"), layoutMs: perFrame("layout"), cpu: total.cpu, ownCpu: byThread ? total.cpu - drawing : undefined, threads: byThread, wakeups: total.wakeups, mw: total.milliwatts, fps: frames / secs, memory: footprint(after).totalMB, steps, kinds };
 }
 
 function writeSession(home, urls) {
@@ -190,17 +233,18 @@ function writeSession(home, urls) {
   return session.windows[0].tabIds;
 }
 
-const METRICS = { cpu: "CPU %", ownCpu: "CPU % without software drawing", wakeups: "wakeups/s", fps: "frames/s", memory: "MiB", mw: "mW" };
+const METRICS = { cpu: "CPU %", ownCpu: "CPU % without software drawing", wakeups: "wakeups/s", fps: "frames/s", drawMs: "draw ms per frame", layoutMs: "layout ms per frame", memory: "MiB", mw: "mW" };
 const fmt = (x) => Number(x.toFixed(x < 10 ? 2 : 1));
 
-function markdown(names, states, samples) {
-  const lines = [`| State | Metric | ${names.join(" | ")} | Paired change |`, `|---|---|${"---|".repeat(names.length + 1)}`];
+export function markdown(names, states, samples) {
+  const lines = [`| State | Input | Metric | ${names.join(" | ")} | Paired change |`, `|---|---|---|${"---|".repeat(names.length + 1)}`];
   for (const state of states) for (const [metric, unit] of Object.entries(METRICS)) {
     const series = Object.fromEntries(names.map((name) => [name, new Map(samples.filter((r) => r.name === name).map((r) => [r.round, r.states[state]?.[metric]]))]));
     const cells = names.map((name) => summarize([...series[name].values()]));
     if (!cells.some((c) => c.n)) continue;
     const change = compareRounds(series)[names[1]];
-    lines.push(`| ${state} | ${unit} | ${cells.map((c) => (c.n ? `${fmt(c.median)} [${fmt(c.min)}–${fmt(c.max)}] n=${c.n}` : "—")).join(" | ")} | ${change ? describeComparison(change) : "—"} |`);
+    if (metric === "fps" && change && change.outcome !== "NOISE") change.outcome = "CHANGE";
+    lines.push(`| ${state} | ${inputOf(STATES[state])} | ${unit} | ${cells.map((c) => (c.n ? `${fmt(c.median)} [${fmt(c.min)}–${fmt(c.max)}] n=${c.n}` : "—")).join(" | ")} | ${change ? describeComparison(change) : "—"} |`);
   }
   for (const state of states) for (const name of names) {
     const runs = samples.filter((r) => r.name === name && r.states[state]).map((r) => r.states[state].kinds);
@@ -264,7 +308,7 @@ async function main() {
         cloneTree(apps[name].home, home);
         const ids = writeSession(home, urls);
         await withInstance(apps[name], async (app) => {
-          const s = { app, pages, hz, tabs: ids, ctl: await app.control(), usage: () => probe(app.pid, apps[name].app) };
+          const s = { app, pages, hz, tabs: ids, window: mainWindow(app.pid), ctl: await app.control(), usage: () => probe(app.pid, apps[name].app) };
           await sleep(settleMs);
           sample.status = await s.ctl.must("status");
           for (const state of states) {
@@ -290,7 +334,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) main().catch((error) => {
   console.error(error.message);
   process.exitCode = 1;
 });
