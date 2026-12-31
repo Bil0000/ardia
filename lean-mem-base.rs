@@ -7815,17 +7815,31 @@ mod tests {
         for code in 0..2 * STEPS.len().pow(LENGTH) {
             let event = code % 2 == 0;
             let steps = (0..LENGTH).map(|at| STEPS[code / 2 / STEPS.len().pow(at) % STEPS.len()]);
-            let steps: Vec<Step> = std::iter::once(Step::Draw).chain(steps).collect();
+            let steps: Vec<Step> = std::iter::once(Step::Draw)
+                .chain(steps)
+                .chain([Step::GpuDone])
+                .collect();
             let mut stall = Some(renderer.stall_gpu_queue()?);
             let mut hidden = false;
+            let mut frames = Vec::new();
             let mut drawn = Vec::new();
             for step in &steps {
                 objc2::rc::autoreleasepool(|_| -> Result<()> {
                     match step {
-                        Step::Draw if event => renderer.render_scene(&scene, full)?,
                         Step::Draw => {
-                            let frame = renderer.encode_scene_into(&scene, &target)?;
+                            let format = target.pixelFormat();
+                            let frame = renderer.render_frame_inner(
+                                &scene,
+                                &target,
+                                full,
+                                full,
+                                format,
+                                event,
+                                event,
+                                &[],
+                            )?;
                             submit(&frame);
+                            frames.push(frame);
                         }
                         Step::Hide => renderer.set_drawable_size(tiny, true),
                         Step::Idle => renderer.set_drawable_size(tiny, false),
@@ -7853,7 +7867,12 @@ mod tests {
                         drawn.len(),
                         "{steps:?} freed what the GPU still reads"
                     );
-                } else if hidden {
+                    continue;
+                }
+                for frame in frames.drain(..) {
+                    wait_until_rendered(&frame).with_context(|| format!("{steps:?}"))?;
+                }
+                if hidden {
                     let deadline = Instant::now() + Duration::from_secs(10);
                     while held() > 0 && Instant::now() < deadline {
                         std::thread::yield_now();
@@ -7861,7 +7880,6 @@ mod tests {
                     assert_eq!(held(), 0, "{steps:?} keeps a hidden window's textures");
                 }
             }
-            drop(stall);
             renderer.set_drawable_size(full, false);
             assert_eq!(renderer.render_scene_to_image(&scene, full)?, picture);
         }
@@ -7871,42 +7889,152 @@ mod tests {
     #[test]
     #[ignore]
     fn lean_mem_measure() -> Result<()> {
-        for busy in [false, true] {
-            objc2::rc::autoreleasepool(|_| -> Result<()> {
-                let mut renderer = MetalRenderer::new_headless(Default::default())?;
-                let full = size(DevicePixels(2880), DevicePixels(1800));
+        use objc2_metal::MTLAllocation as _;
+        type Kept = Vec<objc2::rc::Weak<ProtocolObject<dyn MTLTexture>>>;
+        let full = size(DevicePixels(2880), DevicePixels(1800));
+        let tiny = size(DevicePixels(1), DevicePixels(1));
+        let mut empty = Scene::default();
+        empty.finish();
+        let scene_with = |groups: usize| {
+            let key = gpui::LayerKey(1);
+            let side = DevicePixels(512);
+            let mut scene = Scene::default();
+            scene.layers.frames.push(gpui::LayerFrame {
+                key,
+                generation: 1,
+                background: gpui::rgba(0x336699ff),
+                tile_size: 512,
+                content: std::rc::Rc::new(Scene::default()).into(),
+                dirty_tiles: Vec::new(),
+            });
+            for index in 0..8 {
+                let (x, y) = (index % 4, index / 4);
+                let bounds = Bounds {
+                    origin: point(ScaledPixels(x as f32 * 512.), ScaledPixels(y as f32 * 512.)),
+                    size: size(ScaledPixels(512.), ScaledPixels(512.)),
+                };
+                scene.insert_primitive(gpui::PolychromeSprite {
+                    order: 0,
+                    pad: 0,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Default::default(),
+                    tile: gpui::AtlasTile {
+                        texture_id: gpui::layer_tile_texture_id(key),
+                        tile_id: gpui::layer_tile_id(gpui::TileCoord { x, y }),
+                        padding: 0,
+                        bounds: Bounds {
+                            origin: Default::default(),
+                            size: size(side, side),
+                        },
+                    },
+                });
+            }
+            for _ in 0..groups {
                 let bounds = scaled_bounds(0., 2880., 1800.);
-                let mut scene = Scene::default();
-                for color in [gpui::red(), gpui::blue()] {
-                    scene.push_group(0.5);
-                    scene.insert_primitive(gpui::Quad {
-                        bounds,
-                        content_mask: ContentMask { bounds },
-                        background: color.into(),
-                        ..Default::default()
-                    });
-                    scene.pop_group();
-                }
-                scene.finish();
-                let mut empty = Scene::default();
-                empty.finish();
+                scene.push_group(0.5);
+                scene.insert_primitive(gpui::Quad {
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    background: gpui::red().into(),
+                    ..Default::default()
+                });
+                scene.pop_group();
+            }
+            scene.finish();
+            scene
+        };
+        let read = |renderer: &MetalRenderer, base: usize, kept: &Kept| {
+            objc2::rc::autoreleasepool(|_| {
+                let textures: usize = kept
+                    .iter()
+                    .filter_map(|texture| texture.load())
+                    .map(|texture| texture.allocatedSize())
+                    .sum();
+                let device = renderer.device.currentAllocatedSize() as i64 - base as i64;
+                (device, textures)
+            })
+        };
+        let settled = |renderer: &MetalRenderer, base: usize, kept: &Kept| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while read(renderer, base, kept).1 > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            read(renderer, base, kept)
+        };
+        let run = |scene: &Scene, clear_layers: bool, busy: bool| {
+            objc2::rc::autoreleasepool(|_| -> Result<Vec<(i64, usize)>> {
+                let mut renderer = MetalRenderer::new_headless(Default::default())?;
+                renderer.command_queue = renderer.device.newCommandQueue().context("a queue")?;
                 renderer.render_scene(&empty, full)?;
-                std::thread::sleep(Duration::from_millis(500));
-                let floor = renderer.device.currentAllocatedSize();
-                renderer.render_scene(&scene, full)?;
-                std::thread::sleep(Duration::from_millis(500));
-                let shown = renderer.device.currentAllocatedSize();
-                let stall = if busy { Some(renderer.stall_gpu_queue()?) } else { None };
+                let target = renderer.headless_render_target.clone().context("a target")?;
+                let draw = |renderer: &mut MetalRenderer, scene: &Scene| {
+                    objc2::rc::autoreleasepool(|_| {
+                        let format = target.pixelFormat();
+                        let frame = renderer.render_frame_inner(
+                            scene, &target, full, full, format, true, true, &[],
+                        )?;
+                        submit(&frame);
+                        anyhow::Ok(frame)
+                    })
+                };
+                wait_until_rendered(&*draw(&mut renderer, &empty)?)?;
+                renderer.set_drawable_size(tiny, true);
+                let base = settled(&renderer, 0, &Vec::new()).0 as usize;
+                renderer.set_drawable_size(full, false);
+
+                let stall = busy.then(|| renderer.stall_gpu_queue()).transpose()?;
+                let frame = draw(&mut renderer, scene)?;
+                let mut seen = std::collections::HashSet::new();
+                let kept: Kept = renderer
+                    .pending_resources
+                    .iter()
+                    .flat_map(|(_, resources)| &resources._owned_textures)
+                    .filter(|texture| seen.insert(Retained::as_ptr(texture)))
+                    .map(objc2::rc::Weak::from_retained)
+                    .collect();
+                anyhow::ensure!(!kept.is_empty(), "the frame keeps no textures to measure");
+                let mut seen_bytes = Vec::new();
                 if busy {
-                    renderer.render_scene(&scene, full)?;
+                    renderer.set_drawable_size(tiny, clear_layers);
+                    std::thread::sleep(Duration::from_millis(200));
+                    seen_bytes.push(read(&renderer, base, &kept));
+                    drop(stall);
+                    wait_until_rendered(&frame)?;
+                } else {
+                    wait_until_rendered(&frame)?;
+                    seen_bytes.push(read(&renderer, base, &kept));
+                    renderer.set_drawable_size(tiny, clear_layers);
                 }
-                renderer.set_drawable_size(size(DevicePixels(1), DevicePixels(1)), true);
-                drop(stall);
-                std::thread::sleep(Duration::from_millis(500));
-                let hidden = renderer.device.currentAllocatedSize();
-                eprintln!("MEASURE busy={busy} empty={floor} shown={shown} hidden={hidden}");
-                Ok(())
-            })?;
+                drop(frame);
+                seen_bytes.push(settled(&renderer, base, &kept));
+                Ok(seen_bytes)
+            })
+        };
+        run(&scene_with(2), true, false)?;
+        eprintln!("MEASURE GPU: {}", MetalRenderer::new_headless(Default::default())?.device_name());
+        for (name, groups) in [("8 scroll tiles", 0), ("8 scroll tiles + 2 window groups", 2)] {
+            let scene = scene_with(groups);
+            for (kind, clear_layers) in [("hidden", true), ("idle", false)] {
+                let idle = run(&scene, clear_layers, false)?;
+                let busy = run(&scene, clear_layers, true)?;
+                let labels = [
+                    ("shown", idle[0]),
+                    ("after hide, GPU idle", idle[1]),
+                    ("after hide, GPU busy", busy[0]),
+                    ("then GPU done", busy[1]),
+                ];
+                for (label, (device, textures)) in labels {
+                    eprintln!(
+                        "MEASURE {name} | {kind} | {label} | device {device} bytes ({:.1} MiB) | last frame's textures {textures} bytes ({:.1} MiB)",
+                        device as f64 / 1048576.,
+                        textures as f64 / 1048576.,
+                    );
+                }
+            }
         }
         Ok(())
     }

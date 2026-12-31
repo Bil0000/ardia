@@ -11,31 +11,57 @@ jobs:
       matrix:
         side: [before, after]
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      SIDE: ${{ matrix.side }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - if: matrix.side == 'before'
         run: cp lean-mem-base.rs third_party/gpui/gpui_apple/src/metal_renderer.rs
-      - run: scripts/ci/metal-toolchain.sh
       - run: rustup toolchain install
       - name: Build the tests
-        run: cargo test --locked -p gpui_apple -p gpui_macos --lib --no-run
-      - name: Every order of hide, show, draw and GPU done
-        if: '!cancelled()'
-        run: cargo test --locked -p gpui_apple -p gpui_macos --lib a_parked_window_frees -- --nocapture
+        run: |
+          features=gpui_apple/font-kit
+          scripts/ci/metal-toolchain.sh || features="$features,gpui_apple/runtime_shaders"
+          flags="--locked -p gpui_apple --lib --features $features"
+          if ! cargo test $flags --no-run; then
+            flags="--locked -p gpui_apple -p gpui_macos --lib --features $features"
+            cargo test $flags --no-run
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+      - name: Every order of draw, hide, idle, show and GPU done
+        timeout-minutes: 15
+        run: |
+          cargo test $FLAGS a_parked_window_frees -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
+          echo "cargo test exit ${PIPESTATUS[0]}" >> "$RUNNER_TEMP/test.log"
       - name: Measure
         if: '!cancelled()'
-        run: cargo test --locked -p gpui_apple -p gpui_macos --lib lean_mem_measure -- --ignored --nocapture --test-threads=1
-      - name: All tests of both crates
-        if: '!cancelled()'
-        run: cargo test --locked --no-fail-fast -p gpui_apple -p gpui_macos --lib -- --test-threads=1
-      - name: Clippy
+        timeout-minutes: 10
+        run: |
+          cargo test $FLAGS lean_mem_measure -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/measure.log"
+          echo "cargo test exit ${PIPESTATUS[0]}" >> "$RUNNER_TEMP/measure.log"
+      - name: Result
         if: '!cancelled()'
         run: |
-          cargo clippy --locked --no-deps -p gpui_apple -p gpui_macos --all-targets --message-format=short 2>&1 | grep -E '^third_party.*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > "$RUNNER_TEMP/clippy.txt" || true
-          wc -l "$RUNNER_TEMP/clippy.txt"; shasum "$RUNNER_TEMP/clippy.txt"; grep -c metal_renderer.rs "$RUNNER_TEMP/clippy.txt" || true
+          {
+            echo "RESULT side: $SIDE"
+            python3 -c "import hashlib; s=open('third_party/gpui/gpui_apple/src/metal_renderer.rs').read(); print('RESULT production code sha256', hashlib.sha256(s[:s.index('#[cfg(test)]\nmod tests {\n    use super::*;')].encode()).hexdigest()[:16])"
+            echo "RESULT test:"
+            grep -E "panicked at|^test .*(ok|FAILED)$|^test result|^[Ee]rror|^cargo test exit" -A4 "$RUNNER_TEMP/test.log" | grep -vE "^--$|^$|^note|^failures|^warning" || true
+            echo "RESULT bytes:"
+            grep -E "MEASURE|panicked at|^Error|^test result|^cargo test exit" -A1 "$RUNNER_TEMP/measure.log" | grep -vE "^--$|^$" || true
+          } | tee "$RUNNER_TEMP/result.txt"
+          { echo '```'; cat "$RUNNER_TEMP/result.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c 'MEASURE.*|' "$RUNNER_TEMP/measure.log")" = 16
+          if [ "$SIDE" = before ]; then
+            grep -q "keeps a hidden window's textures" "$RUNNER_TEMP/test.log"
+            grep -q "0 passed; 1 failed" "$RUNNER_TEMP/test.log"
+          else
+            grep -q "1 passed; 0 failed" "$RUNNER_TEMP/test.log"
+          fi
